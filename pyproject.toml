@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantum-bell-explorer"
+version = "0.1.0"
+description = "Seesaw SDP explorer and validator for bound-entangled (PPT) Bell nonlocality"
+readme = "PLAN.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "cvxpy>=1.5",
+    "clarabel>=0.7",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+    "types-PyYAML>=6.0",
+]
+mosek = [
+    "mosek>=10.0",
+]
+
+[project.scripts]
+quantum-bell-explorer = "quantum_bell_explorer.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: tests that take longer than a few seconds",
+]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

@@ -1,0 +1,21 @@
+name: pv_d4_ppt
+description: "Pal-Vertesi d=4 PPT Bell inequality ([2,2,2,2] x [4,2], target violation ~2.10913e-4)"
+alice_outcomes: [2, 2, 2, 2]
+bob_outcomes: [4, 2]
+classical_bound: 0.0
+constant_offset: 0.0
+# Upper bound on violation = score - classical_bound under PPT states (null until verified)
+known_ppt_max_violation: null
+max_violation_tol: 1.0e-6
+terms:
+  - { coeff:  2.0, a: 0, b: 0, x: 0, y: 1 }  # +2 p(00|01)
+  - { coeff: -2.0, a: 0, b: 0, x: 0, y: 0 }  # -2 p(00|00)
+  - { coeff: -1.0, a: 0, b: 2, x: 1, y: 0 }  # -p(02|10)
+  - { coeff: -1.0, a: 0, b: 3, x: 1, y: 0 }  # -p(03|10)
+  - { coeff: -1.0, a: 1, b: 0, x: 1, y: 1 }  # -p(10|11)
+  - { coeff: -1.0, a: 0, b: 1, x: 2, y: 0 }  # -p(01|20)
+  - { coeff: -1.0, a: 0, b: 3, x: 2, y: 0 }  # -p(03|20)
+  - { coeff: -1.0, a: 1, b: 0, x: 2, y: 1 }  # -p(10|21)
+  - { coeff: -1.0, a: 0, b: 1, x: 3, y: 0 }  # -p(01|30)
+  - { coeff: -1.0, a: 0, b: 2, x: 3, y: 0 }  # -p(02|30)
+  - { coeff: -1.0, a: 1, b: 0, x: 3, y: 1 }  # -p(10|31)

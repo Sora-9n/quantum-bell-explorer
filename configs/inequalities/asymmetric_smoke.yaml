@@ -1,0 +1,15 @@
+name: asymmetric_smoke
+description: "Asymmetric mixed 3-outcome and 2-outcome smoke-test inequality with non-zero constant offset"
+alice_outcomes: [3, 2]
+bob_outcomes: [2, 3]
+classical_bound: 1.5
+constant_offset: -0.5
+known_ppt_max_violation: null
+max_violation_tol: 1.0e-6
+terms:
+  - { coeff:  1.0, a: 0, b: 0, x: 0, y: 0 }
+  - { coeff:  1.0, a: 1, b: 1, x: 0, y: 1 }
+  - { coeff:  1.0, a: 2, b: 2, x: 0, y: 1 }
+  - { coeff:  1.0, a: 0, b: 0, x: 1, y: 0 }
+  - { coeff: -1.0, a: 0, b: 1, x: 1, y: 1 }
+  - { coeff: -1.0, a: 1, b: 0, x: 0, y: 0 }
