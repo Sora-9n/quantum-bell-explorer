@@ -214,6 +214,7 @@ def load_run_config_from_snapshot(snapshot_path: Path) -> RunConfig:
     """Reconstruct a RunConfig from a saved config_snapshot.yaml for resume."""
     from quantum_bell_explorer.config import (
         CheckpointConfig,
+        HomotopyStage,
         NoiseConfig,
         PerturbationConfig,
         RunConfig,
@@ -221,6 +222,7 @@ def load_run_config_from_snapshot(snapshot_path: Path) -> RunConfig:
         SeesawConfig,
         SolverConfig,
         SystemConfig,
+        validate_homotopy_schedule,
     )
     from quantum_bell_explorer.types import BellInequality, BellTerm
 
@@ -240,17 +242,21 @@ def load_run_config_from_snapshot(snapshot_path: Path) -> RunConfig:
         max_violation_tol=float(ineq_raw.get("max_violation_tol", 1e-6)),
         terms=terms,
     )
+    system = SystemConfig(**raw["system"])
     ss_raw = dict(raw["seesaw"])
     pert_raw = ss_raw.pop("perturbation", {})
     pert = PerturbationConfig(**pert_raw)
-    seesaw = SeesawConfig(perturbation=pert, **ss_raw)
+    sched_raw = ss_raw.pop("homotopy_schedule", [])
+    homotopy_schedule = [HomotopyStage(**st) for st in sched_raw]
+    validate_homotopy_schedule(homotopy_schedule, system.ppt_constraint)
+    seesaw = SeesawConfig(perturbation=pert, homotopy_schedule=homotopy_schedule, **ss_raw)
     noise_raw = raw.get("noise", {})
     return RunConfig(
         run_name=raw["run_name"],
         run_mode=raw["run_mode"],
         inequality_config=raw["inequality_config"],
         inequality=ineq,
-        system=SystemConfig(**raw["system"]),
+        system=system,
         solver=SolverConfig(**raw["solver"]),
         seesaw=seesaw,
         search=SearchConfig(**raw["search"]),

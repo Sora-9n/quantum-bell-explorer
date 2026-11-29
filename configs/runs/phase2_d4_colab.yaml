@@ -23,11 +23,22 @@ solver:
 seesaw:
   init_strategy: mixed
   projective_ratio: 0.75
-  max_iters: 300
+  max_iters: 200
   patience_iters: 15
   tol_improve: 1.0e-10
   monotonicity_tol: 1.0e-7
   strict_monotonicity_abort: false
+  # PPT ホモトピー法（連続緩和スケジュール）。最終ステージは必ず eps: 0.0（厳密 PPT）で完了する。
+  homotopy_schedule:
+    - { eps: 0.15,   max_iters: 6 }
+    - { eps: 0.08,   max_iters: 6 }
+    - { eps: 0.04,   max_iters: 6 }
+    - { eps: 0.02,   max_iters: 8 }
+    - { eps: 0.01,   max_iters: 8 }
+    - { eps: 0.004,  max_iters: 10 }
+    - { eps: 0.0015, max_iters: 10 }
+    - { eps: 0.0005, max_iters: 10 }
+    - { eps: 0.0,    max_iters: 200 }
   # 注: 早期枝刈り（early pruning）は既定で無効。全試行を patience_iters または max_iters まで実行する。
 
 search:

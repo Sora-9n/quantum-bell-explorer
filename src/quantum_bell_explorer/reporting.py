@@ -18,10 +18,11 @@ def write_run_summary(run_dir: Path, summary: CampaignSummary) -> Path:
 def format_trial_summary(trial: TrialResult) -> str:
     """Format a concise single-line summary for console output."""
     v = trial.validation
+    stage_info = f" homotopy_stages={len(trial.homotopy_stages)}" if trial.homotopy_stages else ""
     return (
         f"[mode={trial.run_mode}] trial={trial.trial_id} status={trial.status} "
         f"repaired_violation={v.repaired_violation:.8e} raw_violation={v.raw_violation:.8e} "
         f"alpha={v.alpha:.2e} lam_min_rho={v.lambda_min_rho_repaired:.2e} "
         f"lam_min_pt={v.lambda_min_rho_pt_repaired if v.lambda_min_rho_pt_repaired is not None else 'N/A'} "
-        f"mono_warnings={trial.monotonicity_violations_count} elapsed={trial.elapsed_sec:.2f}s"
+        f"mono_warnings={trial.monotonicity_violations_count}{stage_info} elapsed={trial.elapsed_sec:.2f}s"
     )

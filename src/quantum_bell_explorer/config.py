@@ -53,6 +53,13 @@ class PerturbationConfig:
 
 
 @dataclass
+class HomotopyStage:
+    eps: float
+    max_iters: int
+    patience_iters: Optional[int] = None
+
+
+@dataclass
 class SeesawConfig:
     init_strategy: InitStrategy = "mixed"
     projective_ratio: float = 0.7
@@ -62,6 +69,42 @@ class SeesawConfig:
     tol_improve: float = 1e-9
     monotonicity_tol: float = 1e-7
     strict_monotonicity_abort: bool = False
+    homotopy_schedule: list[HomotopyStage] = field(default_factory=list)
+
+
+def validate_homotopy_schedule(
+    schedule: list[HomotopyStage],
+    ppt_constraint: bool,
+) -> None:
+    """Validate PPT homotopy relaxation schedule."""
+    if not schedule:
+        return
+    if not ppt_constraint:
+        raise ValueError("homotopy_schedule requires system.ppt_constraint=True")
+
+    prev_eps: Optional[float] = None
+    for idx, stage in enumerate(schedule):
+        if stage.eps < 0.0:
+            raise ValueError(f"homotopy_schedule[{idx}].eps must be >= 0.0, got {stage.eps}")
+        if stage.max_iters < 1:
+            raise ValueError(
+                f"homotopy_schedule[{idx}].max_iters must be >= 1, got {stage.max_iters}"
+            )
+        if stage.patience_iters is not None and stage.patience_iters < 1:
+            raise ValueError(
+                f"homotopy_schedule[{idx}].patience_iters must be >= 1, got {stage.patience_iters}"
+            )
+        if prev_eps is not None and stage.eps > prev_eps:
+            raise ValueError(
+                "homotopy_schedule eps must be monotonically non-increasing: "
+                f"stage {idx - 1} eps={prev_eps} < stage {idx} eps={stage.eps}"
+            )
+        prev_eps = float(stage.eps)
+
+    if schedule[-1].eps != 0.0:
+        raise ValueError(
+            f"Final homotopy stage must have eps == 0.0, got {schedule[-1].eps}"
+        )
 
 
 @dataclass
@@ -121,12 +164,14 @@ class RunConfig:
 
     def config_hash(self) -> str:
         """Compute deterministic hash of core problem and mode specification."""
-        core = {
+        core: dict[str, Any] = {
             "run_mode": self.run_mode,
             "inequality": asdict(self.inequality),
             "system": asdict(self.system),
             "matrix_field": self.system.matrix_field,
         }
+        if self.seesaw.homotopy_schedule:
+            core["homotopy_schedule"] = [asdict(s) for s in self.seesaw.homotopy_schedule]
         payload = json.dumps(core, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -287,6 +332,21 @@ def load_run_config(path: str | Path) -> RunConfig:
             else float(pert_raw.get("require_initial_drop_below", 1.5e-4))
         ),
     )
+    raw_schedule = ss_raw.get("homotopy_schedule", [])
+    if not isinstance(raw_schedule, list):
+        raise ValueError("seesaw.homotopy_schedule must be a list")
+    homotopy_schedule = [
+        HomotopyStage(
+            eps=float(item["eps"]),
+            max_iters=int(item["max_iters"]),
+            patience_iters=(
+                None if item.get("patience_iters") is None else int(item["patience_iters"])
+            ),
+        )
+        for item in raw_schedule
+    ]
+    validate_homotopy_schedule(homotopy_schedule, system.ppt_constraint)
+
     seesaw = SeesawConfig(
         init_strategy=init_strategy,
         projective_ratio=float(ss_raw.get("projective_ratio", 0.7)),
@@ -296,6 +356,7 @@ def load_run_config(path: str | Path) -> RunConfig:
         tol_improve=float(ss_raw.get("tol_improve", 1e-9)),
         monotonicity_tol=float(ss_raw.get("monotonicity_tol", 1e-7)),
         strict_monotonicity_abort=bool(ss_raw.get("strict_monotonicity_abort", False)),
+        homotopy_schedule=homotopy_schedule,
     )
 
     sr_raw = raw.get("search", {})

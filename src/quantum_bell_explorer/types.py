@@ -137,6 +137,17 @@ class SubstepRecord:
 
 
 @dataclass
+class HomotopyStageRecord:
+    """Summary of one completed homotopy relaxation stage."""
+
+    stage_index: int
+    eps: float
+    iterations_completed: int
+    end_raw_score: float
+    status: str
+
+
+@dataclass
 class TrialResult:
     """Result of a single seesaw trial or single-SDP verification."""
 
@@ -155,6 +166,7 @@ class TrialResult:
     max_score_drop: float
     score_history: list[float]
     substeps: list[SubstepRecord] = field(default_factory=list)
+    homotopy_stages: list[HomotopyStageRecord] = field(default_factory=list)
     rho_raw: Optional[np.ndarray] = field(default=None, repr=False)
     A_raw: Optional[POVMList] = field(default=None, repr=False)
     B_raw: Optional[POVMList] = field(default=None, repr=False)
@@ -214,6 +226,7 @@ class TrialResult:
                     None if self.validation.rank_rho_pt is None else int(self.validation.rank_rho_pt)
                 ),
             },
+            "homotopy_stages": [asdict(s) for s in self.homotopy_stages],
             "warnings": all_warnings,
             "validation": self.validation.to_dict(),
         }

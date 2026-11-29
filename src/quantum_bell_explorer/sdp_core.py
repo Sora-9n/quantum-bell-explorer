@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import cvxpy as cp
 import numpy as np
@@ -18,6 +19,7 @@ class _StateSdpTemplate:
     m_param: cp.Parameter
     rho_var: cp.Variable
     prob: cp.Problem
+    ppt_eps_param: Optional[cp.Parameter] = None
 
 
 @dataclass
@@ -32,6 +34,7 @@ _POVM_TEMPLATE_CACHE: dict[tuple[int, int, MatrixField], _PovmSdpTemplate] = {}
 _SDP_STATS: dict[str, int] = {
     "state_solves": 0,
     "povm_solves": 0,
+    "analytic_2out_solves": 0,
     "refine_triggers": 0,
 }
 
@@ -45,6 +48,7 @@ def reset_sdp_stats() -> None:
     """Reset process-local SDP call counters."""
     _SDP_STATS["state_solves"] = 0
     _SDP_STATS["povm_solves"] = 0
+    _SDP_STATS["analytic_2out_solves"] = 0
     _SDP_STATS["refine_triggers"] = 0
 
 
@@ -119,6 +123,7 @@ def _get_state_template(
         return cached
 
     dim_total = dim_a * dim_b
+    dtype = np.complex128 if matrix_field == "complex" else np.float64
     if matrix_field == "complex":
         m_param = cp.Parameter((dim_total, dim_total), hermitian=True)
         rho_var = cp.Variable((dim_total, dim_total), hermitian=True)
@@ -127,17 +132,25 @@ def _get_state_template(
         rho_var = cp.Variable((dim_total, dim_total), symmetric=True)
 
     constraints: list[cp.Constraint] = [rho_var >> 0, _real_part(cp.trace(rho_var)) == 1.0]
+    ppt_eps_param: Optional[cp.Parameter] = None
     if ppt_constraint:
         pt_rho = partial_transpose_cvxpy(rho_var, dim_a, dim_b)
         if matrix_field == "complex":
             pt_herm = 0.5 * (pt_rho + pt_rho.H)
         else:
             pt_herm = 0.5 * (pt_rho + pt_rho.T)
-        constraints.append(pt_herm >> 0)
+        ppt_eps_param = cp.Parameter(nonneg=True)
+        eye = np.eye(dim_total, dtype=dtype)
+        constraints.append(pt_herm + ppt_eps_param * eye >> 0)
 
     objective = cp.Maximize(_real_part(cp.trace(m_param @ rho_var)))
     prob = cp.Problem(objective, constraints)
-    tpl = _StateSdpTemplate(m_param=m_param, rho_var=rho_var, prob=prob)
+    tpl = _StateSdpTemplate(
+        m_param=m_param,
+        rho_var=rho_var,
+        prob=prob,
+        ppt_eps_param=ppt_eps_param,
+    )
     _STATE_TEMPLATE_CACHE[key] = tpl
     return tpl
 
@@ -179,8 +192,11 @@ def solve_state_sdp(
     ppt_constraint: bool,
     matrix_field: MatrixField,
     solver_cfg: SolverConfig,
+    ppt_eps: float = 0.0,
 ) -> tuple[np.ndarray, str, str, list[str]]:
-    """Maximize Bell score over quantum states rho (optionally PPT) using DPP cache."""
+    """Maximize Bell score over quantum states rho (optionally PPT with relaxation ppt_eps)."""
+    if ppt_eps < 0.0:
+        raise ValueError(f"ppt_eps must be >= 0.0, got {ppt_eps}")
     _check_povms_field(A_povms, matrix_field)
     _check_povms_field(B_povms, matrix_field)
 
@@ -189,6 +205,8 @@ def solve_state_sdp(
 
     tpl_main = _get_state_template(dim_a, dim_b, ppt_constraint, matrix_field, "main")
     tpl_main.m_param.value = M_hom
+    if tpl_main.ppt_eps_param is not None:
+        tpl_main.ppt_eps_param.value = float(ppt_eps)
     _SDP_STATS["state_solves"] += 1
     status, used_solver, warnings = solve_cvxpy_problem(tpl_main.prob, solver_cfg)
 
@@ -200,7 +218,7 @@ def solve_state_sdp(
         lam = float(np.linalg.eigvalsh(mat).min())
         if ppt_constraint:
             pt_mat = _symmetrize(partial_transpose_np(mat, dim_a, dim_b), matrix_field)
-            lam = min(lam, float(np.linalg.eigvalsh(pt_mat).min()))
+            lam = min(lam, float(np.linalg.eigvalsh(pt_mat).min()) + float(ppt_eps))
         return lam
 
     if (
@@ -213,6 +231,8 @@ def solve_state_sdp(
             _SDP_STATS["refine_triggers"] += 1
             tpl_ref = _get_state_template(dim_a, dim_b, ppt_constraint, matrix_field, "refine")
             tpl_ref.m_param.value = M_hom
+            if tpl_ref.ppt_eps_param is not None:
+                tpl_ref.ppt_eps_param.value = float(ppt_eps)
             retry_cfg = SolverConfig(
                 name=solver_cfg.name,
                 allow_fallback=solver_cfg.allow_fallback,
@@ -301,12 +321,40 @@ def compute_bob_effective_operators(
     return effective
 
 
+def solve_two_outcome_povm_analytic(
+    w0: np.ndarray,
+    w1: np.ndarray,
+    matrix_field: MatrixField,
+) -> list[np.ndarray]:
+    """Solve 2-outcome POVM optimization exactly via eigendecomposition of (W_0 - W_1).
+
+    Maximizes Re Tr(W_0 A_0 + W_1 A_1) = Re Tr((W_0 - W_1) A_0) + Re Tr(W_1)
+    subject to 0 <= A_0 <= I, A_1 = I - A_0.
+    The optimal A_0 is the projector onto the positive eigenspace of (W_0 - W_1).
+    """
+    diff = _symmetrize(w0 - w1, matrix_field)
+    dim = diff.shape[0]
+    dtype = np.complex128 if matrix_field == "complex" else np.float64
+    eye = np.eye(dim, dtype=dtype)
+
+    eigvals, eigvecs = np.linalg.eigh(diff)
+    pos_mask = eigvals > 0.0
+    if np.any(pos_mask):
+        v_pos = eigvecs[:, pos_mask]
+        a0 = _symmetrize(v_pos @ v_pos.conj().T, matrix_field)
+    else:
+        a0 = np.zeros((dim, dim), dtype=dtype)
+    a1 = _symmetrize(eye - a0, matrix_field)
+    return [a0, a1]
+
+
 def _solve_single_party_povms(
     effective_ops: list[list[np.ndarray]],
     outcomes_per_setting: list[int],
     dim: int,
     matrix_field: MatrixField,
     solver_cfg: SolverConfig,
+    use_analytic_2outcome: bool = True,
 ) -> tuple[POVMList, list[str], str, list[str]]:
     updated: POVMList = []
     statuses: list[str] = []
@@ -314,6 +362,16 @@ def _solve_single_party_povms(
     used_solver_last: str = str(solver_cfg.name)
 
     for setting_idx, (ops_list, m_out) in enumerate(zip(effective_ops, outcomes_per_setting)):
+        if m_out == 2 and use_analytic_2outcome:
+            _SDP_STATS["analytic_2out_solves"] += 1
+            updated.append(
+                solve_two_outcome_povm_analytic(
+                    ops_list[0], ops_list[1], matrix_field=matrix_field
+                )
+            )
+            statuses.append("optimal")
+            continue
+
         tpl = _get_povm_template(dim=dim, m_out=m_out, matrix_field=matrix_field)
         for w_param, w_val in zip(tpl.w_params, ops_list):
             w_param.value = w_val
@@ -344,6 +402,7 @@ def solve_alice_sdp(
     dim_b: int,
     matrix_field: MatrixField,
     solver_cfg: SolverConfig,
+    use_analytic_2outcome: bool = True,
 ) -> tuple[POVMList, list[str], str, list[str]]:
     """Optimize Alice's variable-outcome POVMs with rho and Bob's POVMs fixed."""
     effective = compute_alice_effective_operators(
@@ -360,6 +419,7 @@ def solve_alice_sdp(
         dim=dim_a,
         matrix_field=matrix_field,
         solver_cfg=solver_cfg,
+        use_analytic_2outcome=use_analytic_2outcome,
     )
 
 
@@ -371,6 +431,7 @@ def solve_bob_sdp(
     dim_b: int,
     matrix_field: MatrixField,
     solver_cfg: SolverConfig,
+    use_analytic_2outcome: bool = True,
 ) -> tuple[POVMList, list[str], str, list[str]]:
     """Optimize Bob's variable-outcome POVMs with rho and Alice's POVMs fixed."""
     effective = compute_bob_effective_operators(
@@ -387,4 +448,5 @@ def solve_bob_sdp(
         dim=dim_b,
         matrix_field=matrix_field,
         solver_cfg=solver_cfg,
+        use_analytic_2outcome=use_analytic_2outcome,
     )

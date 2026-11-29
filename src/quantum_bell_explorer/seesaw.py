@@ -11,7 +11,11 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from quantum_bell_explorer.checkpoint import CheckpointManager
-from quantum_bell_explorer.config import RunConfig, configure_thread_limits
+from quantum_bell_explorer.config import (
+    RunConfig,
+    configure_thread_limits,
+    validate_homotopy_schedule,
+)
 from quantum_bell_explorer.inequalities import evaluate_bell_score
 from quantum_bell_explorer.initializers import build_initial_measurements
 from quantum_bell_explorer.reporting import write_run_summary
@@ -22,6 +26,7 @@ from quantum_bell_explorer.sdp_core import (
 )
 from quantum_bell_explorer.types import (
     CampaignSummary,
+    HomotopyStageRecord,
     POVMList,
     SubstepRecord,
     TrialResult,
@@ -52,10 +57,41 @@ def run_single_trial(
     ineq = run_cfg.inequality
     sys_cfg = run_cfg.system
     ss_cfg = run_cfg.seesaw
+    validate_homotopy_schedule(ss_cfg.homotopy_schedule, sys_cfg.ppt_constraint)
 
     rng = np.random.default_rng(trial_seed)
     extra_warnings: list[str] = []
     solver_warnings: list[str] = []
+
+    def _call_state_solver(
+        A_p: POVMList,
+        B_p: POVMList,
+        ppt_eps: float,
+    ) -> tuple[np.ndarray, str, str, list[str]]:
+        if ppt_eps > 0.0:
+            return solve_state_fn(
+                ineq=ineq,
+                A_povms=A_p,
+                B_povms=B_p,
+                dim_a=sys_cfg.dim_a,
+                dim_b=sys_cfg.dim_b,
+                ppt_constraint=sys_cfg.ppt_constraint,
+                matrix_field=sys_cfg.matrix_field,
+                solver_cfg=run_cfg.solver,
+                ppt_eps=ppt_eps,
+            )
+        return solve_state_fn(
+            ineq=ineq,
+            A_povms=A_p,
+            B_povms=B_p,
+            dim_a=sys_cfg.dim_a,
+            dim_b=sys_cfg.dim_b,
+            ppt_constraint=sys_cfg.ppt_constraint,
+            matrix_field=sys_cfg.matrix_field,
+            solver_cfg=run_cfg.solver,
+        )
+
+    initial_eps = float(ss_cfg.homotopy_schedule[0].eps) if ss_cfg.homotopy_schedule else 0.0
 
     def _init_and_state_sdp(local_rng: np.random.Generator) -> tuple[POVMList, POVMList, np.ndarray, str, str, list[str], float, float]:
         A_0, B_0 = build_initial_measurements(
@@ -70,16 +106,7 @@ def run_single_trial(
             unitary_strength=ss_cfg.perturbation.unitary_strength,
             depolarizing_weight=ss_cfg.perturbation.depolarizing_weight,
         )
-        rho_0, st_0, used_0, warn_0 = solve_state_fn(
-            ineq=ineq,
-            A_povms=A_0,
-            B_povms=B_0,
-            dim_a=sys_cfg.dim_a,
-            dim_b=sys_cfg.dim_b,
-            ppt_constraint=sys_cfg.ppt_constraint,
-            matrix_field=sys_cfg.matrix_field,
-            solver_cfg=run_cfg.solver,
-        )
+        rho_0, st_0, used_0, warn_0 = _call_state_solver(A_0, B_0, initial_eps)
         init_score = evaluate_bell_score(ineq, rho_0, A_0, B_0)
         init_val = validate_solution(
             ineq=ineq,
@@ -128,19 +155,29 @@ def run_single_trial(
     max_score_drop = 0.0
     status = "single_sdp"
     iterations_completed = 0
+    homotopy_stages: list[HomotopyStageRecord] = []
 
-    if run_cfg.run_mode != "verify_ref":
-        status = "max_iters"
+    def _run_stage_loop(
+        stage_eps: float,
+        stage_max_iters: int,
+        stage_patience: int,
+    ) -> tuple[str, int]:
+        nonlocal A_povms, B_povms, rho, used_solver, s_prev
+        nonlocal monotonicity_violations_count, max_score_drop, iterations_completed
+
+        stage_status = "max_iters"
         stale_iters = 0
+        stage_iters_done = 0
 
-        for it in range(1, ss_cfg.max_iters + 1):
+        for _ in range(1, stage_max_iters + 1):
             if stop_flag is not None and stop_flag.get("stopped"):
-                status = "interrupted"
+                stage_status = "interrupted"
                 break
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                status = "time_limit"
+                stage_status = "time_limit"
                 break
 
+            global_it = iterations_completed + 1
             iter_start_score = s_prev
             aborted = False
 
@@ -165,7 +202,7 @@ def run_single_trial(
                 extra_warnings.append("MONOTONICITY_WARNING")
             substeps.append(
                 SubstepRecord(
-                    iteration=it,
+                    iteration=global_it,
                     step_type="alice",
                     score=s_a,
                     delta=delta_a,
@@ -175,7 +212,7 @@ def run_single_trial(
             )
             s_prev = s_a
             if (not mono_a and ss_cfg.strict_monotonicity_abort) or delta_a < -1e-4:
-                status = "numerical_error"
+                stage_status = "numerical_error"
                 aborted = True
 
             if not aborted:
@@ -200,7 +237,7 @@ def run_single_trial(
                     extra_warnings.append("MONOTONICITY_WARNING")
                 substeps.append(
                     SubstepRecord(
-                        iteration=it,
+                        iteration=global_it,
                         step_type="bob",
                         score=s_b,
                         delta=delta_b,
@@ -210,21 +247,12 @@ def run_single_trial(
                 )
                 s_prev = s_b
                 if (not mono_b and ss_cfg.strict_monotonicity_abort) or delta_b < -1e-4:
-                    status = "numerical_error"
+                    stage_status = "numerical_error"
                     aborted = True
 
             if not aborted:
                 # Substep 3: State update
-                rho, st_r, used_r, warn_r = solve_state_fn(
-                    ineq=ineq,
-                    A_povms=A_povms,
-                    B_povms=B_povms,
-                    dim_a=sys_cfg.dim_a,
-                    dim_b=sys_cfg.dim_b,
-                    ppt_constraint=sys_cfg.ppt_constraint,
-                    matrix_field=sys_cfg.matrix_field,
-                    solver_cfg=run_cfg.solver,
-                )
+                rho, st_r, used_r, warn_r = _call_state_solver(A_povms, B_povms, stage_eps)
                 used_solver = used_r
                 solver_warnings.extend(warn_r)
                 s_r = evaluate_bell_score(ineq, rho, A_povms, B_povms)
@@ -236,7 +264,7 @@ def run_single_trial(
                     extra_warnings.append("MONOTONICITY_WARNING")
                 substeps.append(
                     SubstepRecord(
-                        iteration=it,
+                        iteration=global_it,
                         step_type="state",
                         score=s_r,
                         delta=delta_r,
@@ -246,10 +274,11 @@ def run_single_trial(
                 )
                 s_prev = s_r
                 if (not mono_r and ss_cfg.strict_monotonicity_abort) or delta_r < -1e-4:
-                    status = "numerical_error"
+                    stage_status = "numerical_error"
                     aborted = True
 
-            iterations_completed = it
+            iterations_completed = global_it
+            stage_iters_done += 1
             score_history.append(s_prev)
 
             if aborted:
@@ -261,9 +290,73 @@ def run_single_trial(
             else:
                 stale_iters = 0
 
-            if stale_iters >= ss_cfg.patience_iters:
-                status = "converged"
+            if stale_iters >= stage_patience:
+                stage_status = "converged"
                 break
+
+        return stage_status, stage_iters_done
+
+    if run_cfg.run_mode != "verify_ref":
+        if not ss_cfg.homotopy_schedule:
+            status, _ = _run_stage_loop(
+                stage_eps=0.0,
+                stage_max_iters=ss_cfg.max_iters,
+                stage_patience=ss_cfg.patience_iters,
+            )
+        else:
+            for stage_idx, stage in enumerate(ss_cfg.homotopy_schedule):
+                stage_eps = float(stage.eps)
+                stage_patience = (
+                    int(stage.patience_iters)
+                    if stage.patience_iters is not None
+                    else ss_cfg.patience_iters
+                )
+                if stage_idx > 0:
+                    if stop_flag is not None and stop_flag.get("stopped"):
+                        status = "interrupted"
+                        extra_warnings.append("HOMOTOPY_INCOMPLETE_FINAL_STAGE")
+                        break
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        status = "time_limit"
+                        extra_warnings.append("HOMOTOPY_INCOMPLETE_FINAL_STAGE")
+                        break
+                    rho, st_tr, used_tr, warn_tr = _call_state_solver(A_povms, B_povms, stage_eps)
+                    used_solver = used_tr
+                    solver_warnings.extend(warn_tr)
+                    s_trans = evaluate_bell_score(ineq, rho, A_povms, B_povms)
+                    substeps.append(
+                        SubstepRecord(
+                            iteration=iterations_completed,
+                            step_type=f"stage_transition(eps={stage_eps:g})",
+                            score=s_trans,
+                            delta=s_trans - s_prev,
+                            solver_status=st_tr,
+                            monotonicity_ok=True,
+                        )
+                    )
+                    # Reset intra-stage monotonicity baseline after tightening PPT relaxation
+                    s_prev = s_trans
+                    score_history.append(s_prev)
+
+                stage_status, stage_iters_done = _run_stage_loop(
+                    stage_eps=stage_eps,
+                    stage_max_iters=stage.max_iters,
+                    stage_patience=stage_patience,
+                )
+                homotopy_stages.append(
+                    HomotopyStageRecord(
+                        stage_index=stage_idx,
+                        eps=stage_eps,
+                        iterations_completed=stage_iters_done,
+                        end_raw_score=s_prev,
+                        status=stage_status,
+                    )
+                )
+                status = stage_status
+                if stage_status in ("interrupted", "time_limit", "numerical_error"):
+                    if stage_idx < len(ss_cfg.homotopy_schedule) - 1 or stage_eps != 0.0:
+                        extra_warnings.append("HOMOTOPY_INCOMPLETE_FINAL_STAGE")
+                    break
 
     validation = validate_solution(
         ineq=ineq,
@@ -291,6 +384,7 @@ def run_single_trial(
         max_score_drop=max_score_drop,
         score_history=score_history,
         substeps=substeps,
+        homotopy_stages=homotopy_stages,
         rho_raw=np.array(rho, copy=True),
         A_raw=_copy_povms(A_povms),
         B_raw=_copy_povms(B_povms),
@@ -312,6 +406,7 @@ def run_campaign(
 ) -> CampaignSummary:
     """Run a multi-start campaign (or verification run) with deterministic seeds and checkpoints."""
     configure_thread_limits(run_cfg.search.blas_threads)
+    validate_homotopy_schedule(run_cfg.seesaw.homotopy_schedule, run_cfg.system.ppt_constraint)
     classical_verified = verify_classical_bound(run_cfg.inequality)
 
     run_dir = (
